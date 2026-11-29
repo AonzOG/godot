@@ -17,7 +17,7 @@ You can change every path and URL in the wizard.
 
 1. Double-click `installer.bat`. Windows PowerShell 5.1 is used; no separate installer framework is needed.
 2. Choose **Install**, **Repair**, or **Uninstall**.
-3. Set the install directory, App Home, AppData directory, repository URLs, and port.
+3. Set the install directory, App Home, AppData directory, repository URLs, and port. Optionally tick **Agent Sprite Forge skills** and choose the sprite project folder.
 4. Wait for the clone, portable toolchain download, and build. The live log is copyable.
 5. Review the report, then use **Run** or **Exit** on the final page.
 
@@ -26,7 +26,7 @@ A first build usually takes 30-90 minutes and needs a working internet connectio
 ## The five pages
 
 1. **Action** - Install, Repair, or Uninstall.
-2. **Configuration** - Paths, upstream/fork/imported repository, optional branch or tag, and debug port with an **Auto-detect** button.
+2. **Configuration** - Paths, upstream/fork/imported repository, optional branch or tag, debug port with an **Auto-detect** button, and the optional Agent Sprite Forge skills component.
 3. **Install and build** - Live copyable log, progress, dependency setup, and compilation.
 4. **Report** - Paths, editor binary, log location, and recovery notes.
 5. **Finish** - **Run** starts `Launch.bat`; **Exit** closes the wizard.
@@ -41,10 +41,28 @@ The installer keeps its dependencies inside the selected install directory:
 - MinGit in `tools\git\` if Git is not already available on the machine.
 - The built editor in `repo\bin\`.
 - Configuration, logs, generated launchers, and an installer copy in the instance folder.
+- Optionally, the Agent Sprite Forge skills component in `components\sprite-skills\` (see below).
 
 It does not install packages globally, modify the system `PATH`, create services, write shortcuts, or require administrator rights. If an existing system Git is found, it is reused rather than duplicated.
 
 The build profile is a Windows x86_64 editor. To avoid extra system SDKs, these optional features are disabled: Direct3D 12, AccessKit, and ANGLE. Vulkan and OpenGL rendering remain available. C#/.NET support and export templates are not built.
+
+## Optional: Agent Sprite Forge skills
+
+The configuration page has an opt-in section for [Agent Sprite Forge](https://github.com/0x0funky/agent-sprite-forge), a set of five agent skills that generate 2D characters, sprite sheets, maps and FX from prompts. It is off by default: it adds roughly 300 MB and a few minutes to the first install.
+
+When enabled, the component reuses what the instance already has instead of downloading a second toolchain:
+
+- The pinned portable Python is **copied** to `components\sprite-skills\python\`, so `numpy`, `Pillow` and `scipy` never land in the build's `site-packages`.
+- The portable Git (or the system Git) clones the skills repository sparsely: `skills`, `shared` and `tools` only, about 8 MB instead of ~100 MB of showcase media.
+- pip is bootstrapped from a pinned wheel and installs the three packages into that copied runtime.
+- ffmpeg 9.0.2 is downloaded once into `components\sprite-skills\ffmpeg\` for the video-derived sprite sets.
+
+The five skills are installed together into `<sprite project folder>\.agents\skills` (the folder defaults to `<App Home>\sprite-project` and can be changed). They must stay together because they call each other's scripts by relative path. A short `SPRITE-FORGE.md` in that folder records the paths and example prompts.
+
+Image generation itself needs a route: an API key (`OPENAI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `ARK_API_KEY` or `FAL_KEY`) or a signed-in Codex/Grok CLI. Without one the skills fall back to code-drawn art, which needs no model.
+
+Repair reinstalls the component; Uninstall removes `components\` and keeps the sprite project folder. If pip cannot find a wheel for the portable Python version, the skills are still installed and the report says the packages did not install, rather than failing the whole Godot setup.
 
 ## Generated files
 
@@ -114,6 +132,7 @@ Common failures:
 - **Compiler/build failure** - copy the log. The worker auto-sizes parallel compile jobs based on available memory and CPU; low-memory machines build more slowly but avoid excessive parallelism.
 - **Antivirus** - scanning build outputs can slow a build significantly. An exclusion for the install folder is optional and is not created by the installer.
 - **Disk space** - the source, downloads, portable tools, and object files share the install volume.
+- **Sprite skills component** - if the report says the sprite Python packages did not install, the copied runtime has no matching wheel; the five skills are still in place and the Agent Sprite Forge installer can provide its own runtime. Run Repair after a network failure to retry the ffmpeg download.
 
 ## Requirements
 
@@ -136,6 +155,7 @@ The build script enforces ASCII-safe embedded PowerShell and validates the gener
 ## Security notes
 
 - Python, SCons, and the fallback toolchain assets are checksum-verified where a published SHA256 is available.
+- The optional sprite component pins its ffmpeg archive (gyan.dev, GPLv3), its pip wheel and its skills repository URL, and verifies every download against the recorded SHA256 before unpacking.
 - The GitHub API is used to select current MinGit/winlibs release assets when possible, with pinned fallback URLs.
 - Repository URLs are stored locally in `instance.json` and `manifest.json` (manifest URLs are redacted). Avoid putting long-lived access tokens in a URL; use Git's credential mechanism instead.
 - Building source executes that repository's `SConstruct` and other build scripts. Only install forks and imported archives that you trust.

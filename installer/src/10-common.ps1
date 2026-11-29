@@ -262,6 +262,34 @@ function Write-AtomicText {
     }
 }
 
+function Get-FileSha256 {
+    param([string]$Path)
+
+    try {
+        $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        if ($hash) { return $hash.ToLowerInvariant() }
+    }
+    catch { }
+    # Get-FileHash lives in a module that can be missing when the installer is started from a
+    # shell with a foreign PSModulePath (PowerShell 7, for example). certutil always exists.
+    $certutil = Join-Path $env:SystemRoot 'System32\certutil.exe'
+    if (Test-Path -LiteralPath $certutil -PathType Leaf) {
+        $previousEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $lines = @(& $certutil -hashfile $Path SHA256 2>&1)
+        }
+        finally {
+            $ErrorActionPreference = $previousEap
+        }
+        foreach ($line in $lines) {
+            $text = ([string]$line).Trim() -replace '\s', ''
+            if ($text -match '^[0-9a-fA-F]{64}$') { return $text.ToLowerInvariant() }
+        }
+    }
+    throw "Could not compute a SHA-256 for $Path."
+}
+
 function Write-JsonFile {
     param(
         [string]$Path,
@@ -664,6 +692,8 @@ function New-DefaultConfiguration {
         upstreamUrl = $script:DefaultUpstreamUrl
         importedSource = ''
         branch = ''
+        spriteSkills = $false
+        spriteProject = Join-Path $appHome 'sprite-project'
         installerSelf = [string]$env:GODOT_FORGE_SELF
         status = 'Planned'
         createdAt = Get-IsoNow
@@ -745,10 +775,32 @@ function Test-InstallerConfiguration {
         }
     }
 
+    # Optional Agent Sprite Forge component. Only the destination is validated here; the
+    # toolchain it reuses is checked by the worker when the component actually runs.
+    if ([bool](Get-Prop $Config 'spriteSkills' $false) -and $Action -ne 'Uninstall') {
+        $spriteProject = Get-CanonicalPath ([string](Get-Prop $Config 'spriteProject' ''))
+        if ([string]::IsNullOrEmpty($spriteProject)) {
+            [void]$errors.Add('Choose a folder for the Agent Sprite Forge skills project.')
+        }
+        else {
+            if (Test-IsDriveRoot $spriteProject) {
+                [void]$errors.Add('The sprite project folder cannot be a drive or network share root.')
+            }
+            if ($install -and (Test-SamePath $spriteProject $install)) {
+                [void]$errors.Add('The sprite project folder must differ from the install directory.')
+            }
+            if (Test-OneDrivePath $spriteProject) {
+                [void]$errors.Add('The sprite project folder is inside OneDrive. Choose a local folder outside OneDrive.')
+            }
+            if (Test-Path -LiteralPath $spriteProject -PathType Leaf) {
+                [void]$errors.Add('The sprite project path is a file, not a folder.')
+            }
+        }
+    }
+
     if ([string]::IsNullOrEmpty($appData)) {
         [void]$errors.Add('Choose a valid per-instance AppData folder under LocalAppData.')
-    }
-    else {
+    }    else {
         $local = Get-CanonicalPath $env:LOCALAPPDATA
         if (-not (Test-PathInside $appData $local)) {
             [void]$errors.Add("The AppData folder must be a subfolder of LocalAppData ($local).")

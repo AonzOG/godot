@@ -537,11 +537,29 @@ function New-ConfigPage {
     $removeRow = $safety.RowCount - 1
     Add-UiControl -Table $safety -Control $removeData -Row $removeRow -Column 0 -ColumnSpan 3
 
+    $sprite = New-UiSection -Title 'Agent Sprite Forge skills (optional)' -Subtitle 'Five agent skills for 2D sprites, maps and FX. Reuses this instance''s Python and Git; adds ffmpeg once.'
+    $spriteCheck = New-Object System.Windows.Forms.CheckBox
+    $spriteCheck.Text = 'Install the sprite and map skills, their sprite runtime, and ffmpeg (about 300 MB extra on the first install).'
+    $spriteCheck.Font = New-UiFont -Size 9
+    $spriteCheck.ForeColor = $script:ColorInk
+    $spriteCheck.AutoSize = $true
+    $spriteCheck.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 6)
+    $spriteCheck.Checked = $false
+    Add-UiRowStyle -Table $sprite -Height 30
+    Add-UiControl -Table $sprite -Control $spriteCheck -Row ($sprite.RowCount - 1) -Column 0 -ColumnSpan 3
+
+    $spriteProjectBox = New-UiTextBox
+    $spriteProjectBrowse = New-UiButton -Text 'Browse...' -Small
+    $spriteProjectBrowse.Tag = 'SpriteProject'
+    Add-UiFormField -Table $sprite -LabelText 'Sprite project folder' -Control $spriteProjectBox -Button $spriteProjectBrowse
+    [void](Add-UiHint -Table $sprite -Text 'The five skills go to <folder>\.agents\skills, which DSH and other agent setups read; the folder is kept by Uninstall. Leave the option off to skip the download entirely.' -Height 44)
+
     $flow.Controls.Add($dest)
     $flow.Controls.Add($repo)
     $flow.Controls.Add($port)
     $flow.Controls.Add($safety)
-    $script:UiState.FormSections = @($dest, $repo, $port, $safety)
+    $flow.Controls.Add($sprite)
+    $script:UiState.FormSections = @($dest, $repo, $port, $safety, $sprite)
     $script:UiState.Fields = @{
         InstallDir = $installBox
         AppHome = $appHomeBox
@@ -551,25 +569,30 @@ function New-ConfigPage {
         Imported = $importedBox
         Branch = $branchBox
         Port = $portNumeric
+        SpriteProject = $spriteProjectBox
     }
     $script:UiState.BrowseButtons = @{
         InstallDir = $installBrowse
         AppHome = $appHomeBrowse
         AppData = $appDataBrowse
         Imported = $importedBrowse
+        SpriteProject = $spriteProjectBrowse
     }
     $script:UiState.ConfigStateLabel = $configState
     $script:UiState.SourceSection = $repo
     $script:UiState.PortSection = $port
     $script:UiState.RemoveAppDataCheck = $removeData
     $script:UiState.SafetyNoteLabel = $safetyNote
+    $script:UiState.SpriteSkillsSection = $sprite
+    $script:UiState.SpriteSkillsCheck = $spriteCheck
     $script:UiState.ConfigFlow = $flow
 
-    foreach ($key in @('InstallDir', 'AppHome', 'AppData', 'Imported')) {
+    foreach ($key in @('InstallDir', 'AppHome', 'AppData', 'Imported', 'SpriteProject')) {
         $button = $script:UiState.BrowseButtons[$key]
         $button.Add_Click({ Browse-UiField -Field ([string]$this.Tag) })
     }
     $autoPort.Add_Click({ Auto-UiDetectPort })
+    $spriteCheck.Add_CheckedChanged({ Update-SpriteSkillsUiState })
     $installBox.Add_Leave({ Update-UiInstallDefaults; if ($script:UiState.SelectedAction -ne 'Install') { Try-UiLoadInstance -Announce:$false | Out-Null } })
     $flow.Add_SizeChanged({ Update-UiSectionWidths })
     return $pageInfo
@@ -824,6 +847,7 @@ function New-ReportPage {
     $reportValues.AppData = Add-ReportRow -Table $reportTable -Label 'AppData'
     $reportValues.Port = Add-ReportRow -Table $reportTable -Label 'Debug port'
     $reportValues.Editor = Add-ReportRow -Table $reportTable -Label 'Editor binary'
+    $reportValues.Sprite = Add-ReportRow -Table $reportTable -Label 'Sprite skills'
     $reportValues.Log = Add-ReportRow -Table $reportTable -Label 'Log file'
     $reportValues.Notes = Add-ReportRow -Table $reportTable -Label 'Notes' -Height 58
     $scroll.Controls.Add($reportTable)
@@ -962,6 +986,19 @@ function Set-UiAction {
     }
 }
 
+function Update-SpriteSkillsUiState {
+    $state = $script:UiState
+    if ($null -eq $state -or $null -eq $state.SpriteSkillsCheck) { return }
+    if ($null -eq $state.Fields -or -not $state.Fields.ContainsKey('SpriteProject')) { return }
+    $enabled = [bool]$state.SpriteSkillsCheck.Checked
+    $box = $state.Fields['SpriteProject']
+    $box.ReadOnly = -not $enabled
+    $box.BackColor = if ($enabled) { [Drawing.Color]::White } else { $script:ColorFieldLocked }
+    if ($state.BrowseButtons.ContainsKey('SpriteProject')) {
+        $state.BrowseButtons['SpriteProject'].Enabled = $enabled
+    }
+}
+
 function Update-UiActionMode {
     if ($null -eq $script:UiState.Fields -or $script:UiState.Fields.Count -eq 0) { return }
     $action = $script:UiState.SelectedAction
@@ -982,6 +1019,10 @@ function Update-UiActionMode {
     $script:UiState.SourceSection.Visible = ($action -eq 'Install')
     $script:UiState.PortSection.Visible = ($action -ne 'Uninstall')
     $script:UiState.RemoveAppDataCheck.Visible = ($action -eq 'Uninstall')
+    if ($null -ne $script:UiState.SpriteSkillsSection) {
+        $script:UiState.SpriteSkillsSection.Visible = ($action -ne 'Uninstall')
+        if ($action -ne 'Uninstall') { Update-SpriteSkillsUiState }
+    }
     $fields['Port'].Enabled = ($action -ne 'Uninstall')
 
     if ($script:UiState.ProgressPageInfo) {
@@ -1054,6 +1095,13 @@ function Set-UiDefaults {
         $fields.Port.Value = [Math]::Max($fields.Port.Minimum, [Math]::Min($fields.Port.Maximum, [decimal](Get-Prop $Config 'port' 7007)))
     }
     catch { }
+    if ($null -ne $script:UiState.SpriteSkillsCheck) {
+        $script:UiState.SpriteSkillsCheck.Checked = [bool](Get-Prop $Config 'spriteSkills' $false)
+        if ($fields.ContainsKey('SpriteProject')) {
+            $fields['SpriteProject'].Text = [string](Get-Prop $Config 'spriteProject' '')
+        }
+        Update-SpriteSkillsUiState
+    }
     $script:UiState.InstallDefaults = [pscustomobject]@{
         InstallDir = [string](Get-Prop $Config 'installDir' '')
         AppHome = [string](Get-Prop $Config 'appHome' '')
@@ -1084,6 +1132,16 @@ function Update-UiInstallDefaults {
         InstallDir = $newInstall
         AppHome = Get-CanonicalPath $fields.AppHome.Text
         AppData = Get-CanonicalPath $fields.AppData.Text
+    }
+
+    # Keep the sprite project under the App Home unless it was pointed somewhere else.
+    $appHomeNow = Get-CanonicalPath $fields.AppHome.Text
+    if ($appHomeNow -and $fields.ContainsKey('SpriteProject')) {
+        $oldDefault = if ($previous.AppHome) { Join-Path $previous.AppHome $script:SpriteSkillsProjectName } else { '' }
+        $spriteText = Get-CanonicalPath $fields.SpriteProject.Text
+        if ([string]::IsNullOrEmpty($spriteText) -or ($oldDefault -and (Test-SamePath $spriteText $oldDefault))) {
+            $fields.SpriteProject.Text = Join-Path $appHomeNow $script:SpriteSkillsProjectName
+        }
     }
 }
 
@@ -1525,6 +1583,11 @@ function Try-UiLoadInstance {
     catch { }
     $state.ConfigStateLabel.Text = "Loaded instance '$([string](Get-Prop $config 'instanceName' ''))' from $root"
     $state.ConfigStateLabel.ForeColor = $script:ColorSuccess
+    if ($null -ne $state.SpriteSkillsCheck) {
+        $state.SpriteSkillsCheck.Checked = [bool](Get-Prop $config 'spriteSkills' $false)
+        $state.Fields.SpriteProject.Text = [string](Get-Prop $config 'spriteProject' '')
+        Update-SpriteSkillsUiState
+    }
     return $true
 }
 
@@ -1552,6 +1615,8 @@ function Build-UiConfiguration {
             upstreamUrl = $fields.Upstream.Text.Trim()
             importedSource = $fields.Imported.Text.Trim()
             branch = $fields.Branch.Text.Trim()
+            spriteSkills = [bool]$state.SpriteSkillsCheck.Checked
+            spriteProject = Get-CanonicalPath $fields.SpriteProject.Text
             installerSelf = [string]$env:GODOT_FORGE_SELF
             status = 'Planned'
             createdAt = Get-IsoNow
@@ -1586,6 +1651,8 @@ function Build-UiConfiguration {
             upstreamUrl = [string](Get-Prop $base 'upstreamUrl' '')
             importedSource = [string](Get-Prop $base 'importedSource' '')
             branch = [string](Get-Prop $base 'branch' '')
+            spriteSkills = [bool]$state.SpriteSkillsCheck.Checked
+            spriteProject = Get-CanonicalPath $fields.SpriteProject.Text
             installerSelf = [string]$env:GODOT_FORGE_SELF
             status = 'Planned'
             createdAt = [string](Get-Prop $base 'createdAt' (Get-IsoNow))
@@ -1940,6 +2007,19 @@ function Populate-UiReport {
     }
     $state.ReportValues.Port.Text = [string](Get-Prop $result 'port' '')
     $state.ReportValues.Editor.Text = [string](Get-Prop $result 'exePath' '')
+    $sprite = Get-Prop $result 'spriteSkills' $null
+    if ($sprite) {
+        $revision = [string](Get-Prop $sprite 'revision' '')
+        if ($revision.Length -gt 12) { $revision = $revision.Substring(0, 12) }
+        $state.ReportValues.Sprite.Text = ('{0} skills in {1}' -f [int](Get-Prop $sprite 'skills' 0), [string](Get-Prop $sprite 'skillsPath' ''))
+        if ($revision) { $state.ReportValues.Sprite.Text += " @ $revision" }
+    }
+    elseif ($success -and $action -ne 'Uninstall') {
+        $state.ReportValues.Sprite.Text = 'not installed'
+    }
+    else {
+        $state.ReportValues.Sprite.Text = ''
+    }
     $log = [string](Get-Prop $result 'logPath' '')
     if (-not $log) { $log = [string](Get-Prop $result 'workingLogPath' '') }
     $state.ReportValues.Log.Text = $log
@@ -1960,6 +2040,12 @@ function Populate-UiReport {
         $notes += 'Debug port is used for Godot''s editor debug server.'
     }
     if ([string](Get-Prop $result 'repoRevision' '')) { $notes += "Source revision: $([string](Get-Prop $result 'repoRevision' ''))" }
+    if ($sprite) {
+        $notes += "Sprite skills: $([string](Get-Prop $sprite 'skillsPath' ''))"
+        if (-not [bool](Get-Prop $sprite 'packages' $false)) {
+            $notes += 'Sprite Python packages did not install; run Repair or use the Agent Sprite Forge installer for its own runtime.'
+        }
+    }
     $state.ReportValues.Notes.Text = ($notes -join '  ')
     $state.ReportOpenInstall.Enabled = (Test-Path -LiteralPath ([string](Get-Prop $result 'installDir' '')) -PathType Container)
     $state.ReportOpenHome.Enabled = (Test-Path -LiteralPath ([string](Get-Prop $result 'appHome' '')) -PathType Container)
@@ -2366,6 +2452,18 @@ function Invoke-UiSmokeTest {
         Set-UiPage -Index 1
         [System.Windows.Forms.Application]::DoEvents()
         Save-UiScreenshot -Form $form -Path (Join-Path $outDir 'page2-config.png')
+
+        # The configuration page scrolls; capture the bottom so the optional sprite
+        # component section is part of the smoke output too.
+        $flow = $script:UiState.ConfigFlow
+        if ($null -ne $flow) {
+            $maxY = [Math]::Max(0, $flow.DisplayRectangle.Height - $flow.ClientSize.Height)
+            $flow.AutoScrollPosition = New-Object System.Drawing.Point(0, $maxY)
+            [System.Windows.Forms.Application]::DoEvents()
+            Save-UiScreenshot -Form $form -Path (Join-Path $outDir 'page2-config-bottom.png')
+            $flow.AutoScrollPosition = New-Object System.Drawing.Point(0, 0)
+            [System.Windows.Forms.Application]::DoEvents()
+        }
 
         Set-UiAction -Action 'Repair'
         [System.Windows.Forms.Application]::DoEvents()

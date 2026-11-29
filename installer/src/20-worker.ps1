@@ -157,7 +157,7 @@ function Invoke-DownloadFile {
     Ensure-Directory (Split-Path -Parent $Destination)
     if (Test-Path -LiteralPath $Destination -PathType Leaf) {
         if ($ExpectedSha256) {
-            $existingHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+            $existingHash = (Get-FileSha256 -Path $Destination)
             if ($existingHash.Equals($ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
                 Write-WorkerLog "Using verified cached download: $(Split-Path -Leaf $Destination)"
                 return
@@ -229,7 +229,7 @@ function Invoke-DownloadFile {
     }
 
     if ($ExpectedSha256) {
-        $hash = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash
+        $hash = (Get-FileSha256 -Path $partial)
         if (-not $hash.Equals($ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
             throw "Checksum verification failed for $Label. Expected $ExpectedSha256 but got $hash."
@@ -994,6 +994,10 @@ function New-InstanceSnapshot {
         upstreamUrl = [string](Get-Prop $Config 'upstreamUrl' '')
         importedSource = [string](Get-Prop $Config 'importedSource' '')
         branch = [string](Get-Prop $Config 'branch' '')
+        spriteSkills = [bool](Get-Prop $Config 'spriteSkills' $false)
+        spriteProject = Get-CanonicalPath ([string](Get-Prop $Config 'spriteProject' ''))
+        spriteRevision = [string](Get-Prop $Config 'spriteRevision' '')
+        spriteSkillsCount = [int](Get-Prop $Config 'spriteSkillsCount' 0)
         installerVersion = $script:InstallerVersion
         status = $Status
         lastAction = [string](Get-Prop $Config 'action' '')
@@ -1391,7 +1395,8 @@ function Write-InstallManifest {
         [object]$SourceInfo,
         [object]$BuildInfo,
         [object]$ToolInfo,
-        [object]$LauncherInfo
+        [object]$LauncherInfo,
+        [object]$ComponentInfo = $null
     )
 
     $root = Get-CanonicalPath ([string](Get-Prop $Config 'installDir' ''))
@@ -1419,6 +1424,9 @@ function Write-InstallManifest {
         }
         launchers = $LauncherInfo
         logDirectory = Join-Path $root 'logs'
+    }
+    if ($null -ne $ComponentInfo) {
+        $manifest.components = [pscustomobject]@{ spriteSkills = $ComponentInfo }
     }
     Write-JsonFile -Path (Join-Path $root 'manifest.json') -Object $manifest
 }
@@ -1461,6 +1469,7 @@ function Get-ManagedTopLevelNames {
     return @(
         'repo',
         'tools',
+        'components',
         'logs',
         'engine',
         'bin',
@@ -1546,7 +1555,7 @@ function Invoke-RepairPreparation {
     }
     Write-WorkerLog 'Removing the previous checkout, portable toolchain, and instance logs.'
     Write-WorkerLog 'Keeping Repair.bat, Uninstall.bat, and the installer copy available for recovery until the new build is ready.'
-    foreach ($name in @('repo', 'tools', 'bin', '.import-staging', 'logs')) {
+    foreach ($name in @('repo', 'tools', 'components', 'bin', '.import-staging', 'logs')) {
         $target = Join-Path $InstallRoot $name
         if (Test-Path -LiteralPath $target) {
             try {
@@ -1557,6 +1566,268 @@ function Invoke-RepairPreparation {
                 throw ("Could not remove '$target'. Close any running Godot editor or tool and retry. " + $_.Exception.Message)
             }
         }
+    }
+}
+
+# ---- Agent Sprite Forge skills (optional component) -----------------------------------
+#
+# Reuses what the instance already has: the pinned portable Python, the portable Git and
+# the download cache. It adds only what the skills need - an interpreter copy that can
+# hold numpy/Pillow/scipy without touching the build environment, ffmpeg, the skills
+# checkout, and the five skill folders in a project.
+
+function Get-SpriteSkillsPaths {
+    param([string]$InstallRoot, [string]$ProjectDir = '')
+
+    $root = Join-Path (Join-Path $InstallRoot 'components') 'sprite-skills'
+    return [pscustomobject]@{
+        Root      = $root
+        InstallRoot = $InstallRoot
+        Downloads = Join-Path (Join-Path $InstallRoot 'tools') 'downloads'
+        Python    = Join-Path $root 'python'
+        PythonExe = Join-Path $root 'python\python.exe'
+        Ffmpeg    = Join-Path $root 'ffmpeg'
+        FfmpegExe = Join-Path $root 'ffmpeg\ffmpeg.exe'
+        Repo      = Join-Path $root 'repo'
+        Project   = $ProjectDir
+        Skills    = if ($ProjectDir) { Join-Path $ProjectDir '.agents\skills' } else { '' }
+        Readme    = if ($ProjectDir) { Join-Path $ProjectDir 'SPRITE-FORGE.md' } else { '' }
+    }
+}
+
+function Get-ProcessOutput {
+    param([string]$FilePath, [string[]]$Arguments = @())
+
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousEap
+    }
+    $lines = @()
+    foreach ($item in @($output)) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) { $lines += $item.Exception.Message }
+        else { $lines += [string]$item }
+    }
+    return [pscustomobject]@{ Code = $code; Text = $lines }
+}
+
+function Ensure-SpritePythonRuntime {
+    param($Paths, [string]$ToolsPythonDir)
+
+    if (-not (Test-Path -LiteralPath $Paths.PythonExe -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ToolsPythonDir 'python.exe') -PathType Leaf)) {
+            throw 'The instance Python runtime is missing, so the sprite component cannot reuse it.'
+        }
+        Write-WorkerLog 'Copying the instance Python runtime for the sprite component (keeps numpy/Pillow/scipy out of the build environment).'
+        Ensure-Directory (Split-Path -Parent $Paths.Python)
+        Copy-Item -LiteralPath $ToolsPythonDir -Destination $Paths.Python -Recurse -Force
+    }
+
+    $pip = Get-ProcessOutput -FilePath $Paths.PythonExe -Arguments @('-m', 'pip', '--version')
+    if ($pip.Code -ne 0) {
+        Write-WorkerLog "Bootstrapping pip $($script:PipVersion) from the pinned wheel."
+        $wheel = Join-Path $Paths.Downloads 'pip.whl'
+        Ensure-Directory $Paths.Downloads
+        Invoke-DownloadFile -Url $script:PipWheelUrl -Destination $wheel -Label "pip $($script:PipVersion)" -ExpectedSha256 $script:PipWheelSha256
+        Expand-ZipSafe -ArchivePath $wheel -DestinationPath (Join-Path $Paths.Python 'Lib\site-packages')
+        Remove-Item -LiteralPath $wheel -Force -ErrorAction SilentlyContinue
+        $pip = Get-ProcessOutput -FilePath $Paths.PythonExe -Arguments @('-m', 'pip', '--version')
+        if ($pip.Code -ne 0) {
+            throw ('pip could not be started in the sprite runtime: ' + ($pip.Text -join ' '))
+        }
+    }
+    Write-WorkerLog ('Sprite runtime pip: ' + (($pip.Text | Select-Object -First 1) -join ' '))
+}
+
+function Install-SpritePythonPackages {
+    param($Paths, [string]$RequirementsPath)
+
+    if (-not (Test-Path -LiteralPath $RequirementsPath -PathType Leaf)) {
+        throw "The Agent Sprite Forge checkout has no requirements.txt at $RequirementsPath."
+    }
+    # --no-cache-dir: the shared pip cache can stall mid-body on some machines (antivirus,
+    # redirected LocalAppData). An installer installs once, so a fresh download is the safer
+    # default. --progress-bar off keeps the worker log readable.
+    $arguments = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
+        '--no-warn-script-location', '--no-cache-dir', '--progress-bar', 'off',
+        '--prefer-binary', '-r', $RequirementsPath)
+    try {
+        Invoke-LoggedNative -FilePath $Paths.PythonExe -Arguments $arguments -Label 'Installing numpy, Pillow and scipy for the sprite skills' | Out-Null
+    }
+    catch {
+        # A wheel may be missing for this Python version. The skills are still installed and
+        # usable with the Agent Sprite Forge installer's own runtime; report and let Repair retry.
+        Write-WorkerLog ('Python packages for the sprite skills did not install: ' + $_.Exception.Message) 'WARN'
+        return $false
+    }
+    $probe = Get-ProcessOutput -FilePath $Paths.PythonExe -Arguments @('-c', 'import numpy, PIL, scipy; print(numpy.__version__, PIL.__version__, scipy.__version__)')
+    if ($probe.Code -ne 0) {
+        Write-WorkerLog ('The sprite packages do not import: ' + ($probe.Text -join ' ')) 'WARN'
+        return $false
+    }
+    Write-WorkerLog ('Sprite packages ready: ' + (($probe.Text | Select-Object -First 1) -join ' '))
+    return $true
+}
+
+function Install-SpriteFFmpeg {
+    param($Paths)
+
+    if (Test-Path -LiteralPath $Paths.FfmpegExe -PathType Leaf) {
+        $existing = Get-ProcessOutput -FilePath $Paths.FfmpegExe -Arguments @('-hide_banner', '-version')
+        if ($existing.Code -eq 0) { return ([string]($existing.Text | Select-Object -First 1)) }
+    }
+    Write-WorkerLog "Downloading ffmpeg $($script:FFmpegVersion) for the sprite skills."
+    $archive = Join-Path $Paths.Downloads 'ffmpeg.zip'
+    Ensure-Directory $Paths.Downloads
+    Invoke-DownloadFile -Url $script:FFmpegZipUrl -Destination $archive -Label "ffmpeg $($script:FFmpegVersion)" -ExpectedSha256 $script:FFmpegZipSha256
+    $staging = Join-Path $Paths.Root 'ffmpeg-staging'
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    Expand-ZipTrusted -ArchivePath $archive -DestinationPath $staging -Label 'ffmpeg'
+    $bin = ''
+    if (Test-Path -LiteralPath (Join-Path $staging 'bin\ffmpeg.exe') -PathType Leaf) {
+        $bin = Join-Path $staging 'bin'
+    }
+    else {
+        $candidate = @(Get-ChildItem -LiteralPath $staging -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'bin\ffmpeg.exe') -PathType Leaf } |
+            Select-Object -First 1)
+        if ($candidate.Count -gt 0) { $bin = Join-Path $candidate[0].FullName 'bin' }
+    }
+    if (-not $bin) { throw 'The ffmpeg archive did not contain bin\ffmpeg.exe.' }
+    Ensure-Directory $Paths.Ffmpeg
+    Copy-Item -Path (Join-Path $bin '*.exe') -Destination $Paths.Ffmpeg -Force
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+    $verify = Get-ProcessOutput -FilePath $Paths.FfmpegExe -Arguments @('-hide_banner', '-version')
+    if ($verify.Code -ne 0) { throw 'ffmpeg was unpacked but does not run.' }
+    return ([string]($verify.Text | Select-Object -First 1))
+}
+
+function Install-SpriteRepository {
+    param($Paths, [object]$Git)
+
+    if (Test-Path -LiteralPath $Paths.Repo) { Remove-Item -LiteralPath $Paths.Repo -Recurse -Force }
+    Ensure-Directory $Paths.Root
+    Invoke-LoggedNative -FilePath $Git.Exe -Arguments @('clone', '--depth', '1', '--filter=blob:none', '--sparse', '--branch', $script:SpriteSkillsRef, '--', $script:SpriteSkillsRepoUrl, $Paths.Repo) -Label "Cloning Agent Sprite Forge ($($script:SpriteSkillsRef))" | Out-Null
+    Invoke-LoggedNative -FilePath $Git.Exe -Arguments @('-C', $Paths.Repo, 'sparse-checkout', 'set', '--cone', 'skills', 'shared', 'tools') -Label 'Restricting the sprite checkout to skills, shared and tools' | Out-Null
+    $revision = Get-ProcessOutput -FilePath $Git.Exe -Arguments @('-C', $Paths.Repo, 'rev-parse', 'HEAD')
+    if ($revision.Code -ne 0) { throw 'The Agent Sprite Forge checkout has no readable revision.' }
+    return ([string]($revision.Text | Select-Object -First 1)).Trim()
+}
+
+function Install-SpriteSkillsIntoProject {
+    param($Paths, [string]$PythonExe)
+
+    $tool = Join-Path $Paths.Repo 'tools\install_skills.py'
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+        throw "The sprite checkout has no tools\install_skills.py at $($Paths.Repo)."
+    }
+    Ensure-Directory $Paths.Project
+    Invoke-LoggedNative -FilePath $PythonExe -Arguments @($tool, '--apply', '--dest', $Paths.Skills) -Label 'Installing the five Agent Sprite Forge skills' | Out-Null
+    Invoke-LoggedNative -FilePath $PythonExe -Arguments @($tool, '--check', '--dest', $Paths.Skills) -Label 'Checking the installed sprite skills' | Out-Null
+    $count = 0
+    foreach ($name in $script:SpriteSkillNames) {
+        if (Test-Path -LiteralPath (Join-Path $Paths.Skills (Join-Path $name 'SKILL.md')) -PathType Leaf) { $count++ }
+    }
+    if ($count -ne $script:SpriteSkillNames.Count) {
+        throw "Only $count of $($script:SpriteSkillNames.Count) sprite skills were installed in $($Paths.Skills)."
+    }
+    return $count
+}
+
+function Write-SpriteSkillsReadme {
+    param($Paths)
+
+    $text = @"
+Agent Sprite Forge skills
+=========================
+
+Installed by the Godot Forge installer into this project folder.
+
+Skills        : $($Paths.Skills)
+Checkout      : $($Paths.Repo)
+Sprite Python : $($Paths.PythonExe)
+ffmpeg        : $($Paths.FfmpegExe)
+
+Use them from an agent session opened in this folder:
+
+  Use `$generate2dsprite to make a master still of a fox ranger, side view facing right.
+  Show me three takes.
+
+Then:
+
+  Use `$video2dsprite to turn the approved master into idle, run, attack and hurt, and
+  export it for Godot.
+
+Image generation needs a route: an API key (OPENAI_API_KEY, GOOGLE_API_KEY, XAI_API_KEY,
+ARK_API_KEY or FAL_KEY) or a signed-in Codex/Grok CLI. Without one the skills fall back
+to code-drawn art. Video-derived sets need the ffmpeg above.
+
+DSH picks new skills up at the next step of an open session; Claude Code and Codex read
+them when a session starts. Run Repair in the Godot Forge installer to reinstall this
+component; Uninstall keeps this project folder.
+"@
+    Write-Utf8NoBom -Path $Paths.Readme -Text ($text -replace "`r`n", "`n")
+}
+
+function Install-SpriteSkillsComponent {
+    param(
+        [object]$Config,
+        [string]$InstallRoot,
+        [object]$Git,
+        [object]$Python
+    )
+
+    $project = Get-CanonicalPath ([string](Get-Prop $Config 'spriteProject' ''))
+    if ([string]::IsNullOrEmpty($project)) {
+        throw 'The sprite skills component needs a project folder.'
+    }
+    $paths = Get-SpriteSkillsPaths -InstallRoot $InstallRoot -ProjectDir $project
+    Ensure-Directory $paths.Root
+    Ensure-Directory $project
+
+    Write-WorkerStatus -State 'running' -Percent 92 -Stage 'Sprite skills' -Message 'Reusing the instance Python and Git for the Agent Sprite Forge skills.'
+
+    # The copied interpreter must not see whatever packages this machine installed for its
+    # own Python 3.14 (%APPDATA%\Python\Python314\site-packages). Without this the pip
+    # bootstrap would silently reuse a user-site pip and numpy could come from anywhere.
+    $previousNoUserSite = $env:PYTHONNOUSERSITE
+    $previousUtf8 = $env:PYTHONUTF8
+    $previousUnbuffered = $env:PYTHONUNBUFFERED
+    $env:PYTHONNOUSERSITE = '1'
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONUNBUFFERED = '1'
+    try {
+        $toolsPython = Join-Path (Join-Path $InstallRoot 'tools') 'python'
+        Ensure-SpritePythonRuntime -Paths $paths -ToolsPythonDir $toolsPython
+        $ffmpegVersion = Install-SpriteFFmpeg -Paths $paths
+        $revision = Install-SpriteRepository -Paths $paths -Git $Git
+        $packagesOk = Install-SpritePythonPackages -Paths $paths -RequirementsPath (Join-Path $paths.Repo 'requirements.txt')
+        $count = Install-SpriteSkillsIntoProject -Paths $paths -PythonExe $paths.PythonExe
+        Write-SpriteSkillsReadme -Paths $paths
+    }
+    finally {
+        $env:PYTHONNOUSERSITE = $previousNoUserSite
+        $env:PYTHONUTF8 = $previousUtf8
+        $env:PYTHONUNBUFFERED = $previousUnbuffered
+    }
+
+    Write-WorkerLog "Sprite skills: $count installed in $($paths.Skills); checkout $revision."
+    return [pscustomobject]@{
+        enabled    = $true
+        project    = $project
+        skills     = $count
+        skillsPath = $paths.Skills
+        repo       = $paths.Repo
+        revision   = $revision
+        python     = $paths.PythonExe
+        ffmpeg     = $ffmpegVersion
+        packages   = $packagesOk
+        readme     = $paths.Readme
     }
 }
 
@@ -1629,7 +1900,12 @@ function Invoke-InstallOrRepair {
     $build = Invoke-GodotBuild -InstallRoot $root -Python $python -MinGW $mingw -RepoPath $source.RepoPath
     $build | Add-Member -NotePropertyName Revision -NotePropertyValue $source.Revision -Force
 
-    Write-WorkerStatus -State 'running' -Percent 90 -Stage 'Writing launchers' -Message 'Generating Launch.bat, Repair.bat, Uninstall.bat, and configuration.'
+    $spriteInfo = $null
+    if ([bool](Get-Prop $Config 'spriteSkills' $false)) {
+        $spriteInfo = Install-SpriteSkillsComponent -Config $Config -InstallRoot $root -Git $git -Python $python
+    }
+
+    Write-WorkerStatus -State 'running' -Percent 96 -Stage 'Writing launchers' -Message 'Generating Launch.bat, Repair.bat, Uninstall.bat, and configuration.'
     $toolInfo = [pscustomobject]@{
         git = $git.Version
         gitPortable = [bool]$git.Portable
@@ -1640,9 +1916,15 @@ function Invoke-InstallOrRepair {
     }
     $configForWrite = $Config
     $configForWrite | Add-Member -NotePropertyName buildOutput -NotePropertyValue $build.RelativePath -Force
+    if ($null -ne $spriteInfo) {
+        $configForWrite | Add-Member -NotePropertyName spriteSkills -NotePropertyValue $true -Force
+        $configForWrite | Add-Member -NotePropertyName spriteProject -NotePropertyValue $spriteInfo.project -Force
+        $configForWrite | Add-Member -NotePropertyName spriteRevision -NotePropertyValue $spriteInfo.revision -Force
+        $configForWrite | Add-Member -NotePropertyName spriteSkillsCount -NotePropertyValue $spriteInfo.skills -Force
+    }
     $snapshot = Write-InstanceMetadata -Config $configForWrite -Status 'Installed' -BuildInfo $build
     $launchers = Write-LaunchersAndDocs -Config $configForWrite -BuildInfo $build -ToolInfo $toolInfo
-    Write-InstallManifest -Config $configForWrite -SourceInfo $source -BuildInfo $build -ToolInfo $toolInfo -LauncherInfo $launchers
+    Write-InstallManifest -Config $configForWrite -SourceInfo $source -BuildInfo $build -ToolInfo $toolInfo -LauncherInfo $launchers -ComponentInfo $spriteInfo
 
     $registryOk = Update-InstanceRegistry -Config $configForWrite -Status 'Installed'
     if (-not $registryOk) { Write-WorkerLog 'Installed successfully, but the shared port/instance registry could not be updated.' 'WARN' }
@@ -1675,6 +1957,7 @@ function Invoke-InstallOrRepair {
         exePath = $build.ExePath
         repoRevision = $source.Revision
         tools = $toolInfo
+        spriteSkills = $spriteInfo
         registryUpdated = $registryOk
         config = $snapshot
     }
@@ -1703,7 +1986,7 @@ function Invoke-Uninstall {
     }
 
     Write-WorkerStatus -State 'running' -Percent 25 -Stage 'Removing checkout' -Message 'Deleting the Godot source and portable dependencies.'
-    foreach ($name in @('repo', 'tools', 'bin', '.import-staging', 'logs')) {
+    foreach ($name in @('repo', 'tools', 'components', 'bin', '.import-staging', 'logs')) {
         $target = Join-Path $root $name
         if (Test-Path -LiteralPath $target) {
             try {
@@ -1776,7 +2059,7 @@ function Invoke-Uninstall {
         }
         else {
             Write-WorkerStatus -State 'running' -Percent 82 -Stage 'Finalizing' -Message 'Preserving files not owned by the installer.'
-            foreach ($name in @('engine', 'Launch.bat', 'Repair.bat', 'Uninstall.bat', 'README.txt', 'manifest.json', 'instance.json')) {
+            foreach ($name in @('engine', 'components', 'Launch.bat', 'Repair.bat', 'Uninstall.bat', 'README.txt', 'manifest.json', 'instance.json')) {
                 $target = Join-Path $root $name
                 if (Test-Path -LiteralPath $target) {
                     try {
